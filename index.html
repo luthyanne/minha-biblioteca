@@ -49,6 +49,7 @@ window.libraryBackup = {
       <button class="primary" value="login">Entrar</button>
       <button value="signup">Criar conta</button>
     </form>
+    <p id="library-google"><button type="button">Entrar com Google</button></p>
     <form id="library-invite" hidden>
       <p><label>Defina sua senha <input name="password" type="password" autocomplete="new-password" minlength="8" required></label></p>
       <button>Salvar senha</button>
@@ -79,6 +80,8 @@ window.libraryBackup = {
   const picker = controls.querySelector("input");
   const logout = dialog.querySelector("[data-cloud=logout]");
   const close = dialog.querySelector("[data-cloud=close]");
+  const google = dialog.querySelector("#library-google");
+  const verifierKey = "minha-biblioteca:google-pkce";
   let session;
   let revision;
   let factorId;
@@ -111,6 +114,7 @@ window.libraryBackup = {
     revision = undefined;
     factorId = undefined;
     form.hidden = false;
+    google.hidden = false;
     controls.hidden = true;
     close.hidden = true;
     app.style.display = "none";
@@ -141,6 +145,43 @@ window.libraryBackup = {
     }
   }
 
+  async function startMfa() {
+    const user = await request("/auth/v1/user");
+    session.user = user;
+    const factors = user.factors ?? [];
+    factorId = factors.find(factor => factor.factor_type === "totp" && factor.status === "verified")?.id;
+    let instructions = "Digite o código de seis dígitos do seu aplicativo autenticador.";
+    if (!factorId) {
+      const factor = await request("/auth/v1/factors", "POST", { factor_type: "totp", issuer: "Minha Biblioteca" });
+      factorId = factor.id;
+      qr.src = "data:image/svg+xml," + encodeURIComponent(factor.totp.qr_code);
+      qr.hidden = false;
+      instructions = "Escaneie o QR code no seu aplicativo autenticador e digite o código gerado.";
+    }
+    mfa.querySelector("p").textContent = instructions;
+    form.hidden = true;
+    google.hidden = true;
+    logout.hidden = false;
+    mfa.hidden = false;
+    mfa.elements.code.focus();
+    return "";
+  }
+
+  google.querySelector("button").addEventListener("click", () => {
+    run(async () => {
+      const settings = await request("/auth/v1/settings");
+      if (!settings.external.google) throw Error("O login com Google ainda está sendo configurado.");
+      const bytes = crypto.getRandomValues(new Uint8Array(32));
+      const verifier = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+      const challenge = btoa(String.fromCharCode(...digest)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+      sessionStorage.setItem(verifierKey, verifier);
+      const params = new URLSearchParams({ provider: "google", code_challenge: challenge, code_challenge_method: "s256" });
+      location.assign(endpoint + "/auth/v1/authorize?" + params);
+      return "Abrindo o Google…";
+    });
+  });
+
   form.addEventListener("submit", event => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(form));
@@ -157,23 +198,7 @@ window.libraryBackup = {
       try {
         session = await request("/auth/v1/token?grant_type=password", "POST", data);
         form.reset();
-        const user = await request("/auth/v1/user");
-        const factors = user.factors ?? [];
-        factorId = factors.find(factor => factor.factor_type === "totp" && factor.status === "verified")?.id;
-        let instructions = "Digite o código de seis dígitos do seu aplicativo autenticador.";
-        if (!factorId) {
-          const factor = await request("/auth/v1/factors", "POST", { factor_type: "totp", issuer: "Minha Biblioteca" });
-          factorId = factor.id;
-          qr.src = factor.totp.qr_code.startsWith("data:") ? factor.totp.qr_code : "data:image/svg+xml," + encodeURIComponent(factor.totp.qr_code);
-          qr.hidden = false;
-          instructions = "Escaneie o QR code no seu aplicativo autenticador e digite o código gerado.";
-        }
-        mfa.querySelector("p").textContent = instructions;
-        form.hidden = true;
-        logout.hidden = false;
-        mfa.hidden = false;
-        mfa.elements.code.focus();
-        return "";
+        return await startMfa();
       } catch (error) {
         signOut();
         throw error;
@@ -187,11 +212,32 @@ window.libraryBackup = {
   dialog.addEventListener("cancel", event => {
     if (controls.hidden) event.preventDefault();
   });
+  const query = new URLSearchParams(location.search);
+  const oauthCode = query.get("code");
+  if (oauthCode || query.has("error") || callback.has("error")) {
+    history.replaceState(null, "", location.pathname);
+    const verifier = sessionStorage.getItem(verifierKey);
+    sessionStorage.removeItem(verifierKey);
+    if (oauthCode && verifier) {
+      run(async () => {
+        try {
+          session = await request("/auth/v1/token?grant_type=pkce", "POST", { auth_code: oauthCode, code_verifier: verifier });
+          return await startMfa();
+        } catch {
+          signOut();
+          throw Error("Não foi possível concluir o acesso com Google. Tente novamente.");
+        }
+      });
+    } else {
+      status.textContent = "O acesso com Google não foi concluído. Tente novamente.";
+    }
+  }
   if (callback.has("access_token")) {
     history.replaceState(null, "", location.pathname + location.search);
     if (callback.get("type") === "invite") {
       session = { access_token: callback.get("access_token") };
       form.hidden = true;
+      google.hidden = true;
       invite.hidden = false;
       status.textContent = "Crie uma senha para acessar sua biblioteca.";
     } else if (callback.get("type") === "signup") {
